@@ -65,6 +65,8 @@ def before_scenario(context, scenario):
     context.last_response = None
     context.last_payload = None
     context.last_status_code = None
+    context._payload_cache = {}
+    context.last_timeout = False
 
     async def reset():
         async with httpx.AsyncClient() as client:

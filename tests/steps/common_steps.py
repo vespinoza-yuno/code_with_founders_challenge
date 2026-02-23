@@ -10,50 +10,10 @@ from pathlib import Path
 import httpx
 from behave import given, then, when
 
-from tests.helpers.async_runner import run_async  # noqa: F401 — re-exported for compat
+from tests.helpers.async_runner import run_async
 
 # Ensure src is importable
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
-
-
-def before_all(context: Context):
-    """Start mock server before all tests."""
-    from mock_server.app import create_app
-
-    app = create_app()
-    config = uvicorn.Config(app, host=MOCK_HOST, port=MOCK_PORT, log_level="warning")
-    server = uvicorn.Server(config)
-    thread = threading.Thread(target=server.run, daemon=True)
-    thread.start()
-
-    context.mock_server = server
-    context.mock_host = MOCK_HOST
-    context.mock_port = MOCK_PORT
-    context.base_url = f"http://{MOCK_HOST}:{MOCK_PORT}"
-
-    # Wait for server to start
-    async def wait_for_server():
-        async with httpx.AsyncClient() as client:
-            for _ in range(50):
-                try:
-                    resp = await client.post(f"{context.base_url}/v1/mock/reset")
-                    if resp.status_code == 200:
-                        return
-                except httpx.ConnectError:
-                    pass
-                await asyncio.sleep(0.1)
-            raise RuntimeError("Mock server failed to start")
-
-    run_async(wait_for_server())
-
-
-def after_scenario(context: Context, scenario):
-    """Reset mock server state after each scenario."""
-    async def reset():
-        async with httpx.AsyncClient() as client:
-            await client.post(f"{context.base_url}/v1/mock/reset")
-
-    run_async(reset())
 
 
 # ---------------------------------------------------------------------------

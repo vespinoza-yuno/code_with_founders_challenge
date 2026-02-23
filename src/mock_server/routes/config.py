@@ -4,15 +4,18 @@ These endpoints allow test code to:
 - Configure the mock server's behaviour before each test scenario.
 - Reset all state between tests.
 - Inspect the request log for assertion purposes.
+- Force payment status transitions for testing.
+- Receive webhooks via an internal sink.
 """
 
 from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
+from ..models.payment import PaymentStatus, PaymentSubStatus, now_iso
 from ..state import ServerState, get_state
 
 router = APIRouter(prefix="/v1/mock", tags=["config"])
@@ -67,13 +70,40 @@ class ScenarioConfig(BaseModel):
         default=True,
         description="Whether to enforce valid payment state transitions",
     )
+    force_status: str | None = Field(
+        default=None,
+        description="Force all payments to this status (e.g., 'DECLINED', 'PENDING')",
+    )
+    decline_code: str | None = Field(
+        default=None,
+        description="Decline reason code when force_status is DECLINED",
+    )
+    idempotency_ttl_seconds: int | None = Field(
+        default=None,
+        description="TTL for idempotency keys in seconds (None = no expiry)",
+    )
+    webhook_sink_fail_count: int = Field(
+        default=0,
+        description="Number of times the webhook sink should return 500 before succeeding",
+    )
 
 
 class RequestCountResponse(BaseModel):
     """Response for GET /v1/mock/requests/count."""
 
-    total: int
+    count: int
     by_path: dict[str, int] = Field(default_factory=dict)
+
+
+class SetStatusRequest(BaseModel):
+    """Payload for POST /v1/mock/payments/{id}/set-status."""
+
+    status: str
+    decline_code: str | None = None
+    check_transition: bool = Field(
+        default=False,
+        description="If true, enforce state transition validation before applying",
+    )
 
 
 # ------------------------------------------------------------------
@@ -85,11 +115,16 @@ async def configure_scenario(
     body: ScenarioConfig,
     state: ServerState = Depends(get_state),
 ) -> dict[str, Any]:
-    """Set the behaviour scenario for subsequent payment requests."""
-    state.scenario_config = body.model_dump()
-    # Reset counters when a new scenario is configured so fail_count
-    # tracking starts fresh.
-    state.request_counters = {}
+    """Merge behaviour configuration for subsequent payment requests.
+
+    Only fields explicitly set in the request body are updated;
+    unset fields retain their current values.
+    """
+    update = body.model_dump(exclude_unset=True)
+    state.scenario_config.update(update)
+    # Reset counters when scenario changes so fail_count tracking starts fresh.
+    if "scenario" in update or "fail_count" in update:
+        state.request_counters = {}
     return {"status": "configured", "config": state.scenario_config}
 
 
@@ -127,4 +162,81 @@ async def get_request_count(
     if path is not None:
         by_path = {path: by_path.get(path, 0)}
 
-    return RequestCountResponse(total=total, by_path=by_path)
+    return RequestCountResponse(count=total, by_path=by_path)
+
+
+# ------------------------------------------------------------------
+# Admin: Force payment status (for state-transition BDD tests)
+# ------------------------------------------------------------------
+
+@router.post("/payments/{payment_id}/set-status")
+async def set_payment_status(
+    payment_id: str,
+    body: SetStatusRequest,
+    state: ServerState = Depends(get_state),
+) -> dict[str, Any]:
+    """Force a payment to a specific status (test-only admin endpoint)."""
+    record = await state.get_payment(payment_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail=f"Payment {payment_id} not found")
+
+    try:
+        new_status = PaymentStatus(body.status)
+    except ValueError:
+        raise HTTPException(
+            status_code=400, detail=f"Invalid status: {body.status}"
+        )
+
+    # Optionally enforce state transition validation
+    if body.check_transition:
+        if not record.validate_transition(new_status):
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Invalid state transition: {record.status.value} -> {new_status.value}. "
+                    f"Current status {record.status.value} does not allow transition to "
+                    f"{new_status.value}."
+                ),
+            )
+
+    sub_status_map = {
+        PaymentStatus.AUTHORIZED: PaymentSubStatus.AUTHORIZED,
+        PaymentStatus.CAPTURED: PaymentSubStatus.CAPTURED,
+        PaymentStatus.DECLINED: PaymentSubStatus.DECLINED,
+        PaymentStatus.ERROR: PaymentSubStatus.ERROR,
+        PaymentStatus.PENDING: PaymentSubStatus.CREATED,
+        PaymentStatus.CANCELED: PaymentSubStatus.CANCELED,
+        PaymentStatus.REFUNDED: PaymentSubStatus.REFUNDED,
+    }
+    new_sub = sub_status_map.get(new_status, PaymentSubStatus.AUTHORIZED)
+
+    record.status = new_status
+    record.sub_status = new_sub
+    record.updated_at = now_iso()
+    if body.decline_code:
+        record.decline_code = body.decline_code
+
+    return {"status": "updated", "payment_id": payment_id, "new_status": body.status}
+
+
+# ------------------------------------------------------------------
+# Webhook sink (receives webhooks from the delivery loop)
+# ------------------------------------------------------------------
+
+@router.post("/webhook-sink")
+async def webhook_sink(
+    request: Request,
+    state: ServerState = Depends(get_state),
+) -> dict[str, str]:
+    """Internal webhook sink for testing webhook delivery.
+
+    Supports configurable failure: returns 500 for the first
+    ``webhook_sink_fail_count`` requests, then 200.
+    """
+    fail_count = state.scenario_config.get("webhook_sink_fail_count", 0)
+    counter = state.increment_counter("webhook_sink")
+
+    if counter <= fail_count:
+        raise HTTPException(status_code=500, detail="Simulated webhook delivery failure")
+
+    return {"status": "received"}

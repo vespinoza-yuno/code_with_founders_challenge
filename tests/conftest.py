@@ -238,10 +238,12 @@ def payment_payload():
         idempotency_key=None,
         account_id=None,
     ):
+        # Use sentinel to distinguish "not provided" from "explicitly empty"
+        key = idempotency_key if idempotency_key is not None else unique_idempotency_key()
         return build_payment_request(
             amount=amount,
             currency=currency,
-            idempotency_key=idempotency_key or unique_idempotency_key(),
+            idempotency_key=key,
             account_id=account_id,
         )
 

@@ -85,12 +85,31 @@ def step_perform_action(context, action):
 
         async with httpx.AsyncClient(timeout=httpx.Timeout(10.0)) as client:
             if action == "authorize":
-                # Authorization happens during creation
-                pass
+                # Use the mock admin endpoint to force AUTHORIZED status
+                resp = await client.post(
+                    f"{base_url}/v1/mock/payments/{payment_id}/set-status",
+                    json={"status": "AUTHORIZED"},
+                )
+                context.last_action_status = resp.status_code
+                # Fetch the updated payment for the response
+                get_resp = await client.get(f"{base_url}/v1/payments/{payment_id}")
+                context.last_response = get_resp.json()
             elif action == "decline":
-                pass
+                resp = await client.post(
+                    f"{base_url}/v1/mock/payments/{payment_id}/set-status",
+                    json={"status": "DECLINED", "decline_code": "GENERIC_DECLINE"},
+                )
+                context.last_action_status = resp.status_code
+                get_resp = await client.get(f"{base_url}/v1/payments/{payment_id}")
+                context.last_response = get_resp.json()
             elif action == "error":
-                pass
+                resp = await client.post(
+                    f"{base_url}/v1/mock/payments/{payment_id}/set-status",
+                    json={"status": "ERROR"},
+                )
+                context.last_action_status = resp.status_code
+                get_resp = await client.get(f"{base_url}/v1/payments/{payment_id}")
+                context.last_response = get_resp.json()
             elif action == "capture":
                 resp = await client.post(
                     f"{base_url}/v1/payments/{payment_id}/capture",
@@ -118,16 +137,27 @@ def step_perform_action(context, action):
 
 @when('the payment action "{action}" is attempted')
 def step_attempt_action(context, action):
-    """Attempt a state transition action (may be invalid)."""
+    """Attempt a state transition action (may be invalid).
+
+    Uses validated endpoints so invalid transitions return 409.
+    """
+    # Map action names to target statuses for the validated set-status endpoint
+    _action_to_status = {
+        "authorize": "AUTHORIZED",
+        "decline": "DECLINED",
+        "error": "ERROR",
+    }
+
     async def attempt():
         base_url = context.base_url
         payment_id = context.current_payment_id
 
         async with httpx.AsyncClient(timeout=httpx.Timeout(10.0)) as client:
-            if action == "authorize":
+            if action in _action_to_status:
+                # Use the mock admin endpoint with validation enabled
                 resp = await client.post(
-                    f"{base_url}/v1/payments/{payment_id}/capture",
-                    json={"amount": "100.00", "currency": "USD"},
+                    f"{base_url}/v1/mock/payments/{payment_id}/set-status",
+                    json={"status": _action_to_status[action], "check_transition": True},
                 )
             elif action == "capture":
                 resp = await client.post(

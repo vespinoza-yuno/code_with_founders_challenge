@@ -1,0 +1,63 @@
+name: Load Tests
+
+on:
+  workflow_dispatch:
+    inputs:
+      scenario:
+        description: "Load test scenario"
+        required: true
+        type: choice
+        options:
+          - locustfile
+          - retry_storm
+      duration:
+        description: "Test duration in seconds"
+        required: false
+        default: "120"
+      users:
+        description: "Peak concurrent users"
+        required: false
+        default: "100"
+  schedule:
+    - cron: "0 6 * * 1"  # Weekly Monday 6am UTC
+
+jobs:
+  load-test:
+    name: Load Test — ${{ inputs.scenario || 'locustfile' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -e ".[all]"
+
+      - name: Start mock servers
+        run: |
+          python -m uvicorn src.mock_acquirer.app:app --host 127.0.0.1 --port 8901 --log-level warning &
+          python -m uvicorn src.webhook_receiver.app:app --host 127.0.0.1 --port 8902 --log-level warning &
+          sleep 3
+          curl -sf http://127.0.0.1:8901/health || exit 1
+          curl -sf http://127.0.0.1:8902/health || exit 1
+
+      - name: Run load test
+        run: >
+          locust
+          -f tests/load/${{ inputs.scenario || 'locustfile' }}.py
+          --headless
+          --host http://127.0.0.1:8901
+          -u ${{ inputs.users || '100' }}
+          -r 20
+          --run-time ${{ inputs.duration || '120' }}s
+          --csv=load-results
+          --html=load-report.html
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: load-test-results
+          path: |
+            load-results*.csv
+            load-report.html

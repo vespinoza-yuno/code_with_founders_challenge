@@ -1,0 +1,126 @@
+name: Payment Retry Test Suite
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+
+  lint:
+    name: Lint & Type Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -e ".[dev]"
+      - run: ruff check src/ tests/
+      - run: ruff format --check src/ tests/
+
+  unit-tests:
+    name: Unit Tests
+    runs-on: ubuntu-latest
+    needs: lint
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -e ".[dev]"
+      - run: pytest tests/unit/ -v --junitxml=junit-unit.xml --cov=src --cov-report=xml
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: unit-test-results
+          path: |
+            junit-unit.xml
+            coverage.xml
+
+  integration-idempotency:
+    name: Integration — Idempotency
+    runs-on: ubuntu-latest
+    needs: unit-tests
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -e ".[dev]"
+      - name: Run idempotency tests
+        run: >
+          pytest tests/integration/test_idempotency/ -v
+          --junitxml=junit-idempotency.xml
+          --timeout=30
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: idempotency-results
+          path: junit-idempotency.xml
+
+  integration-timeout-retry:
+    name: Integration — Timeout & Retry
+    runs-on: ubuntu-latest
+    needs: unit-tests
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -e ".[dev]"
+      - name: Run timeout and retry tests
+        run: >
+          pytest tests/integration/test_timeout_retry/ -v
+          --junitxml=junit-timeout.xml
+          --timeout=60
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: timeout-retry-results
+          path: junit-timeout.xml
+
+  integration-webhooks:
+    name: Integration — Webhooks
+    runs-on: ubuntu-latest
+    needs: unit-tests
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -e ".[dev]"
+      - name: Run webhook tests
+        run: >
+          pytest tests/integration/test_webhooks/ -v
+          --junitxml=junit-webhooks.xml
+          --timeout=30
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: webhook-results
+          path: junit-webhooks.xml
+
+  summary:
+    name: Test Summary
+    runs-on: ubuntu-latest
+    if: always()
+    needs:
+      - integration-idempotency
+      - integration-timeout-retry
+      - integration-webhooks
+    steps:
+      - name: Check results
+        run: |
+          echo "All integration test jobs completed."
+          echo "Check individual job results for details."

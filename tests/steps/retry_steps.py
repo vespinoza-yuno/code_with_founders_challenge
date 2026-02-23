@@ -63,24 +63,59 @@ def step_configure_hard_decline(context, code):
 
 
 # ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _get_or_build_payload(context, amount, currency, key):
+    """Return a cached payload for the given key+amount+currency, or build a new one.
+
+    Caching ensures that retries with the same idempotency key AND
+    the same amount/currency use the exact same payload (same
+    merchant_reference, etc.), preventing idempotency hash mismatches.
+
+    Requests with the same key but different amount/currency will get a
+    fresh payload, which correctly triggers a 409 Conflict on the server.
+    """
+    if not hasattr(context, "_payload_cache"):
+        context._payload_cache = {}
+
+    cache_key = (key, amount, currency)
+    if cache_key in context._payload_cache:
+        return context._payload_cache[cache_key]
+
+    payload = build_payment_request(
+        amount=amount, currency=currency, idempotency_key=key
+    )
+    context._payload_cache[cache_key] = payload
+    return payload
+
+
+# ---------------------------------------------------------------------------
 # When steps
 # ---------------------------------------------------------------------------
 
 
 @when('a payment of "{amount}" "{currency}" is submitted with idempotency key "{key}"')
 def step_submit_payment_with_key(context, amount, currency, key):
-    """Submit a single payment request with a specified idempotency key."""
+    """Submit a single payment request with a specified idempotency key.
+
+    Handles ReadTimeout gracefully so timeout scenarios don't crash the step.
+    Caches the payload by key to allow identical retries.
+    """
+    payload = _get_or_build_payload(context, amount, currency, key)
+    context.last_payload = payload
+
     async def submit():
-        payload = build_payment_request(
-            amount=amount, currency=currency, idempotency_key=key
-        )
-        context.last_payload = payload
         async with httpx.AsyncClient(timeout=httpx.Timeout(10.0)) as client:
-            resp = await client.post(f"{context.base_url}/v1/payments", json=payload)
-            body = resp.json()
-            context.responses.append(body)
-            context.last_response = body
-            context.last_status_code = resp.status_code
+            try:
+                resp = await client.post(f"{context.base_url}/v1/payments", json=payload)
+                body = resp.json()
+                context.responses.append(body)
+                context.last_response = body
+                context.last_status_code = resp.status_code
+            except httpx.ReadTimeout:
+                context.last_timeout = True
 
     run_async(submit())
 
@@ -118,11 +153,14 @@ def step_retry_same_key(context):
     async def retry():
         payload = context.last_payload
         async with httpx.AsyncClient(timeout=httpx.Timeout(10.0)) as client:
-            resp = await client.post(f"{context.base_url}/v1/payments", json=payload)
-            body = resp.json()
-            context.responses.append(body)
-            context.last_response = body
-            context.last_status_code = resp.status_code
+            try:
+                resp = await client.post(f"{context.base_url}/v1/payments", json=payload)
+                body = resp.json()
+                context.responses.append(body)
+                context.last_response = body
+                context.last_status_code = resp.status_code
+            except httpx.ReadTimeout:
+                context.last_timeout = True
 
     run_async(retry())
 
@@ -208,8 +246,31 @@ def step_wait_delayed(context):
 
 @when('the first {count:d} attempts fail with network errors')
 def step_attempts_fail(context, count):
-    """Record that the first N attempts failed."""
-    context.failed_attempts = count
+    """Submit the payment additional times to account for the first N failures.
+
+    Step 1 already submitted the payment once (attempt 1). This step
+    submits count-1 more times so that a total of ``count`` requests
+    have been sent, all expected to fail.
+    """
+    already_sent = 1  # the initial submit step
+    remaining = count - already_sent
+
+    async def submit_remaining():
+        payload = context.last_payload
+        for _ in range(remaining):
+            async with httpx.AsyncClient(timeout=httpx.Timeout(10.0)) as client:
+                try:
+                    resp = await client.post(
+                        f"{context.base_url}/v1/payments", json=payload
+                    )
+                    body = resp.json()
+                    context.responses.append(body)
+                    context.last_response = body
+                except httpx.ReadTimeout:
+                    context.last_timeout = True
+
+    if remaining > 0:
+        run_async(submit_remaining())
 
 
 @when('the payment is retried a {ordinal} time with the same idempotency key')
@@ -255,7 +316,7 @@ def step_last_attempt_succeeds(context):
 
 @then("the mock server should show {count:d} requests received")
 def step_request_count(context, count):
-    """Assert the mock server received exactly N requests."""
+    """Assert the mock server received at least N requests."""
     async def check():
         async with httpx.AsyncClient() as client:
             resp = await client.get(f"{context.base_url}/v1/mock/requests/count")

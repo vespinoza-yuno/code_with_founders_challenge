@@ -40,13 +40,29 @@ class ServerState:
         self.webhook_deliveries: list[dict[str, Any]] = []
         self.scenario_config: dict[str, Any] = _default_config()
         self.locks: dict[str, asyncio.Lock] = {}
+        self.payment_locks: dict[str, asyncio.Lock] = {}
         # Counter used by behaviors that track per-scenario call counts
         self.request_counters: dict[str, int] = {}
 
     async def reset(self) -> None:
-        """Clear all state back to pristine defaults."""
+        """Clear all state back to pristine defaults.
+
+        Drains the webhook queue instead of replacing it so the background
+        delivery task (which holds a reference to the queue) keeps working.
+        """
         async with self._state_lock:
+            # Drain the existing webhook queue
+            old_queue = self.webhook_queue
             self._init_stores()
+            # Restore the original queue object (drained) so the delivery task
+            # doesn't lose its reference
+            self.webhook_queue = old_queue
+            while not old_queue.empty():
+                try:
+                    old_queue.get_nowait()
+                    old_queue.task_done()
+                except asyncio.QueueEmpty:
+                    break
 
     # ------------------------------------------------------------------
     # Payment helpers
@@ -118,6 +134,13 @@ class ServerState:
                 self.locks[key] = asyncio.Lock()
             return self.locks[key]
 
+    async def get_or_create_payment_lock(self, payment_id: str) -> asyncio.Lock:
+        """Return a per-payment asyncio.Lock for serializing state transitions."""
+        async with self._state_lock:
+            if payment_id not in self.payment_locks:
+                self.payment_locks[payment_id] = asyncio.Lock()
+            return self.payment_locks[payment_id]
+
     # ------------------------------------------------------------------
     # Scenario counter helpers (used by intermittent / multiple_timeouts)
     # ------------------------------------------------------------------
@@ -152,4 +175,8 @@ def _default_config() -> dict[str, Any]:
         "webhook_delay_ms": 0,
         "rate_limit_threshold": 100,
         "state_transition_validation": True,
+        "force_status": None,
+        "decline_code": None,
+        "idempotency_ttl_seconds": None,
+        "webhook_sink_fail_count": 0,
     }

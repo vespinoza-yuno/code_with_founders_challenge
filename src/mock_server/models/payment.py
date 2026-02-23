@@ -14,6 +14,7 @@ class PaymentStatus(str, enum.Enum):
 
     PENDING = "PENDING"
     AUTHORIZED = "AUTHORIZED"
+    CAPTURED = "CAPTURED"
     DECLINED = "DECLINED"
     ERROR = "ERROR"
     CANCELED = "CANCELED"
@@ -45,10 +46,12 @@ VALID_STATE_TRANSITIONS: dict[PaymentStatus, set[PaymentStatus]] = {
         PaymentStatus.CANCELED,
     },
     PaymentStatus.AUTHORIZED: {
+        PaymentStatus.CAPTURED,
         PaymentStatus.CANCELED,
         PaymentStatus.REFUNDED,
-        # AUTHORIZED can also transition to itself when capturing (sub_status changes)
-        PaymentStatus.AUTHORIZED,
+    },
+    PaymentStatus.CAPTURED: {
+        PaymentStatus.REFUNDED,
     },
     PaymentStatus.DECLINED: set(),  # terminal state
     PaymentStatus.ERROR: {
@@ -113,6 +116,10 @@ class PaymentResponse(BaseModel):
         default=None,
         description="Authorization code from the acquirer/provider",
     )
+    decline_code: str | None = Field(
+        default=None,
+        description="Decline reason code when status is DECLINED",
+    )
     created_at: str = Field(..., description="ISO 8601 creation timestamp")
     idempotency_key: str | None = Field(
         default=None,
@@ -137,6 +144,7 @@ class PaymentRecord(BaseModel):
     amount: str
     currency: str
     authorization_code: str | None = None
+    decline_code: str | None = None
     created_at: str
     idempotency_key: str | None = None
     merchant_reference: str | None = None
@@ -156,6 +164,7 @@ class PaymentRecord(BaseModel):
             amount=self.amount,
             currency=self.currency,
             authorization_code=self.authorization_code,
+            decline_code=self.decline_code,
             created_at=self.created_at,
             idempotency_key=self.idempotency_key,
             merchant_reference=self.merchant_reference,

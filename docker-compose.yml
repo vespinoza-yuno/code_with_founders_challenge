@@ -1,0 +1,26 @@
+services:
+  mock-server:
+    build: .
+    ports:
+      - "8099:8099"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import httpx; httpx.get('http://localhost:8099/health')"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  test-runner:
+    build: .
+    depends_on:
+      mock-server:
+        condition: service_healthy
+    environment:
+      - MOCK_SERVER_HOST=mock-server
+      - MOCK_SERVER_PORT=8099
+    command: >
+      sh -c "
+        pytest tests/ -m 'not load' --timeout=30 -v --tb=short --alluredir=allure-results &&
+        behave tests/features/ --no-capture
+      "
+    volumes:
+      - ./allure-results:/app/allure-results

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from datetime import datetime, timezone
 from typing import Any
 
 from ..models.payment import now_iso
@@ -22,7 +23,8 @@ class IdempotencyConflictError(Exception):
     def __init__(self, key: str) -> None:
         self.key = key
         super().__init__(
-            f"Idempotency key '{key}' has already been used with a different request payload"
+            f"Idempotency conflict: key '{key}' payload mismatch — "
+            f"the same key was used with a different request payload"
         )
 
 
@@ -41,6 +43,7 @@ async def check_idempotency(
     key: str,
     payload: dict[str, Any],
     state: ServerState,
+    config: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Check whether an idempotency key has been seen before.
 
@@ -57,6 +60,19 @@ async def check_idempotency(
     entry = state.idempotency_store.get(key)
     if entry is None:
         return None
+
+    # Check TTL expiry if configured
+    if config:
+        ttl = config.get("idempotency_ttl_seconds")
+        if ttl is not None:
+            created_at = entry.get("created_at")
+            if created_at:
+                created = datetime.fromisoformat(created_at)
+                elapsed = (datetime.now(timezone.utc) - created).total_seconds()
+                if elapsed > ttl:
+                    # Key expired — remove and treat as new
+                    del state.idempotency_store[key]
+                    return None
 
     incoming_hash = _payload_hash(payload)
     if entry["payload_hash"] == incoming_hash:
